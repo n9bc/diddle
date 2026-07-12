@@ -23,6 +23,8 @@ const N_FFT: usize = 256;
 const HOP: usize = 48;
 const BAND_LO: usize = 32; // ceil(400 / (3200/256))
 const BAND_HI: usize = 97; // floor(1200 / (3200/256)) + 1  (exclusive)
+const BAND_LO_HZ: f32 = 400.0;
+const BAND_HI_HZ: f32 = 1200.0;
 const FREQ_BINS: usize = BAND_HI - BAND_LO; // 65
 
 const WINDOW: usize = 6 * SR; // 19200 samples (6 s) — matches training clip length
@@ -152,6 +154,90 @@ fn reflect_pad(x: &[f32], pad: usize) -> Vec<f32> {
     out
 }
 
+// ------------------------------------------------------------- front-end (DSP)
+/// fldigi-inspired CW conditioner: AGC + tone AFC + matched narrow bandpass +
+/// re-center to a fixed pitch. Isolates ONE CW signal from a busy passband and
+/// normalizes level, so the neural model sees a clean, consistent tone.
+struct Conditioner {
+    tone_fft: Arc<dyn Fft<f32>>,
+}
+
+const TONE_NFFT: usize = 4096;
+const OUT_PITCH: f32 = 600.0;
+const COND_BW_HZ: f32 = 90.0;
+
+impl Conditioner {
+    fn new() -> Self {
+        Self { tone_fft: FftPlanner::new().plan_fft_forward(TONE_NFFT) }
+    }
+
+    /// Dominant CW tone in 400..1200 Hz (Hz).
+    fn detect_tone(&self, audio: &[f32]) -> f32 {
+        let m = TONE_NFFT.min(audio.len());
+        let mut buf = vec![Complex32::new(0.0, 0.0); TONE_NFFT];
+        for i in 0..m {
+            buf[i] = Complex32::new(audio[i], 0.0);
+        }
+        self.tone_fft.process(&mut buf);
+        let bin_hz = SR as f32 / TONE_NFFT as f32;
+        let lo = (BAND_LO_HZ / bin_hz).floor() as usize;
+        let hi = ((BAND_HI_HZ / bin_hz).ceil() as usize).min(TONE_NFFT / 2);
+        let mut best = lo.max(1);
+        let mut bv = 0.0f32;
+        for b in lo.max(1)..hi {
+            let mag = buf[b].norm();
+            if mag > bv {
+                bv = mag;
+                best = b;
+            }
+        }
+        best as f32 * bin_hz
+    }
+
+    fn condition(&self, audio: &[f32]) -> Vec<f32> {
+        let n = audio.len();
+        if n < TONE_NFFT {
+            return audio.to_vec();
+        }
+        let sr = SR as f32;
+        let pi = std::f32::consts::PI;
+        // 1. AGC — unit RMS (removes wild live-audio scale).
+        let rms = (audio.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt() + 1e-9;
+        // 2. tone AFC
+        let tone = self.detect_tone(audio);
+        // 3. downconvert to baseband + two cascaded 1-pole LPFs (matched-ish);
+        //    incremental phasor rotation avoids large-argument trig error.
+        let alpha = 1.0 - (-2.0 * pi * (COND_BW_HZ * 0.5) / sr).exp();
+        let (ds, dc) = (-2.0 * pi * tone / sr).sin_cos(); // per-step down-rotation
+        let (us, uc) = (2.0 * pi * OUT_PITCH / sr).sin_cos(); // per-step up-rotation
+        let (mut pr, mut pj) = (1.0f32, 0.0f32); // downconvert phasor
+        let (mut ur, mut uj) = (1.0f32, 0.0f32); // upconvert phasor
+        let (mut b_i, mut b_q, mut c_i, mut c_q) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut out = vec![0f32; n];
+        for k in 0..n {
+            let s = audio[k] / rms;
+            let (di, dq) = (s * pr, s * pj); // baseband sample (I, Q)
+            b_i += alpha * (di - b_i);
+            b_q += alpha * (dq - b_q);
+            c_i += alpha * (b_i - c_i);
+            c_q += alpha * (b_q - c_q);
+            out[k] = c_i * ur - c_q * uj; // re-center at OUT_PITCH, real part
+            // advance phasors (rotate by the per-step angle)
+            let (npr, npj) = (pr * dc - pj * ds, pr * ds + pj * dc);
+            pr = npr;
+            pj = npj;
+            let (nur, nuj) = (ur * uc - uj * us, ur * us + uj * uc);
+            ur = nur;
+            uj = nuj;
+        }
+        let peak = out.iter().fold(0f32, |m, &v| m.max(v.abs())) + 1e-9;
+        for v in out.iter_mut() {
+            *v /= peak;
+        }
+        out
+    }
+}
+
 // ------------------------------------------------------- decode core (UI-free)
 /// Model session + tokens + spectrogram front-end. Decodes 3200 Hz audio to text;
 /// no Tauri / streaming state, so it's directly testable from an example or test.
@@ -159,6 +245,7 @@ pub struct CwEngine {
     session: Session,
     tokens: Vec<String>,
     fe: SpectrogramFE,
+    cond: Conditioner,
 }
 
 impl CwEngine {
@@ -171,12 +258,15 @@ impl CwEngine {
             session,
             tokens,
             fe: SpectrogramFE::new(),
+            cond: Conditioner::new(),
         })
     }
 
     /// Decode a window of 3200 Hz audio to text.
     pub fn decode_3200(&mut self, audio: &[f32]) -> Option<String> {
-        let (spec, t) = self.fe.compute(audio);
+        // fldigi-style front-end: isolate + normalize one CW signal first.
+        let conditioned = self.cond.condition(audio);
+        let (spec, t) = self.fe.compute(&conditioned);
         if t == 0 {
             return None;
         }
@@ -239,6 +329,7 @@ impl CwNeural {
             self.new_since_decode = 0;
             let window: Vec<f32> = self.buf.iter().copied().collect();
             if let Some(text) = self.engine.decode_3200(&window) {
+                tracing::info!(cw = %text, "cw:text emit");
                 let _ = self.app.emit("cw:text", text);
             }
         }

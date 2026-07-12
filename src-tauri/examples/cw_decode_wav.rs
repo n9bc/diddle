@@ -37,7 +37,21 @@ fn main() {
         } else {
             raw
         };
-        let text = eng.decode_clip(&mono, spec.sample_rate).unwrap_or_default();
-        println!("{path}  ({} Hz) -> {text:?}", spec.sample_rate);
+        let sr = spec.sample_rate;
+        println!("{path}  ({sr} Hz, {:.1}s)", mono.len() as f32 / sr as f32);
+        let win = (6.0 * sr as f32) as usize;
+        let step = (3.0 * sr as f32) as usize;
+        if mono.len() > win + step {
+            // rolling 6 s window every 3 s — mirrors the live pane
+            let mut i = 0;
+            while i + win <= mono.len() {
+                let t = eng.decode_clip(&mono[i..i + win], sr).unwrap_or_default();
+                println!("  [{:>4.0}-{:>4.0}s] {t:?}", i as f32 / sr as f32, (i + win) as f32 / sr as f32);
+                i += step;
+            }
+        } else {
+            let t = eng.decode_clip(&mono, sr).unwrap_or_default();
+            println!("  -> {t:?}");
+        }
     }
 }

@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::dsp::{MultiDecoder, RttyDemod, RttyTunable, Spectrum, TuningScope};
+use crate::dsp::{CwNeural, MultiDecoder, RttyDemod, RttyTunable, Spectrum, TuningScope};
 use crate::scp::ScpDb;
 
 const FFT_SIZE: usize = 4096;
@@ -105,6 +105,7 @@ impl WavPlayer {
             let mut scope =
                 TuningScope::new(sample_rate, initial_cfg.mark_hz, initial_cfg.space_hz);
             let mut rtty_gen = initial_gen;
+            let mut cw = CwNeural::new(sample_rate, app_for_task.clone()).ok();
             let mut multi = MultiDecoder::new(sample_rate, app_for_task, scp_for_task);
 
             let chunk_dur =
@@ -137,6 +138,9 @@ impl WavPlayer {
                 }
 
                 multi.push_audio(chunk);
+                if let Some(c) = cw.as_mut() {
+                    c.push_audio(chunk);
+                }
                 for frame in spectrum.push(chunk) {
                     multi.push_spectrum(&frame.mags_db, frame.fft_size);
                     let _ = me.app.emit("spectrum", &frame);

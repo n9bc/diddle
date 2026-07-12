@@ -26,6 +26,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "models/deepfist.onnx",
+      "models/deepfist.onnx.json"
+    ],
     "publisher": "WW2DX",
     "copyright": "Copyright © 2026 WW2DX",
     "category": "Utility",

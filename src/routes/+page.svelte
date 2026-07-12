@@ -3,6 +3,7 @@
   import Header from "$lib/Header.svelte";
   import Waterfall from "$lib/Waterfall.svelte";
   import DecoderView from "$lib/DecoderView.svelte";
+  import CwDecoderView from "$lib/CwDecoderView.svelte";
   import EntryWindow from "$lib/EntryWindow.svelte";
   import FKeys from "$lib/FKeys.svelte";
   import Logbook from "$lib/Logbook.svelte";
@@ -81,6 +82,7 @@
 <main>
   <Waterfall />
   <DecoderView />
+  <CwDecoderView />
   <EntryWindow {rig} />
   <FKeys />
   <BandmapPanel {rig} />

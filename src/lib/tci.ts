@@ -77,6 +77,12 @@ export function onRtty(cb: (chunk: string) => void): Promise<UnlistenFn> {
   return listen<string>("rtty", (e) => cb(e.payload));
 }
 
+/// DeepFist neural CW decoder. Fires each decode pass with the full text of the
+/// current rolling ~6 s window (replace-in-place, not incremental).
+export function onCwText(cb: (text: string) => void): Promise<UnlistenFn> {
+  return listen<string>("cw:text", (e) => cb(e.payload));
+}
+
 /// Fires once per character as our own RTTY transmission goes on the air,
 /// paced to the TX audio. Used to echo sent text into the decoder window.
 export function onTxEcho(cb: (chunk: string) => void): Promise<UnlistenFn> {

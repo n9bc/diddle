@@ -117,6 +117,23 @@ pub async fn set_rtty_config(
     Ok(())
 }
 
+/// Set the CW decoder's signal lock: `follow_max` = snap to the loudest signal;
+/// otherwise Hold. `tone_hz` (optional) locks Hold onto a clicked spectrum peak.
+#[tauri::command]
+pub fn cw_set_lock(
+    state: State<'_, AppState>,
+    follow_max: bool,
+    tone_hz: Option<f32>,
+) -> Result<(), String> {
+    if let Some(hz) = tone_hz {
+        if !(50.0..=4000.0).contains(&hz) {
+            return Err(format!("tone out of range: {hz}"));
+        }
+    }
+    state.cw.set_lock(follow_max, tone_hz);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_log(app: tauri::AppHandle, qsos: Vec<Qso>) -> Result<(), String> {
     log_storage::save(&app, &qsos).await

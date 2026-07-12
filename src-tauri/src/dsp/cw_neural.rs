@@ -10,9 +10,11 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use ort::session::Session;
@@ -30,6 +32,59 @@ const FREQ_BINS: usize = BAND_HI - BAND_LO; // 65
 const WINDOW: usize = 6 * SR; // 19200 samples (6 s) — matches training clip length
 const DECODE_EVERY: usize = SR * 3 / 2; // re-decode every ~1.5 s of new audio
 const MIN_DECODE: usize = SR; // need >=1 s buffered before first decode
+
+// CW tuning-indicator: emit a narrow-band spectrum + the locked tone ~6x/s.
+const TUNE_EVERY: usize = SR / 6; // ~167 ms of new audio between cw:tune frames
+const TUNE_WIN: usize = TONE_NFFT; // analysis window for the tune FFT
+const TUNE_BINS: usize = 96; // display bins across the CW band
+const HOLD_TRACK_HZ: f32 = 40.0; // in Hold mode, follow signal drift within ±this
+
+// ------------------------------------------------ shared CW tuning/lock control
+/// Thread-safe knobs shared between the ipc command handler and the streaming
+/// decoder in the audio loop (mirrors `RttyTunable`). Controls which signal the
+/// conditioner locks onto: follow the strongest peak, or hold a chosen tone.
+pub struct CwControl {
+    follow_max: AtomicBool, // true = snap to loudest; false = hold `locked_chz`
+    locked_chz: AtomicU32,  // held/tracked tone in centi-Hz (Hz*100); 0 = unset
+}
+
+impl Default for CwControl {
+    fn default() -> Self {
+        // Default Hold: lock the signal you're on so louder QRM can't steal it.
+        Self { follow_max: AtomicBool::new(false), locked_chz: AtomicU32::new(0) }
+    }
+}
+
+impl CwControl {
+    pub fn follow_max(&self) -> bool {
+        self.follow_max.load(Ordering::Relaxed)
+    }
+    pub fn locked_hz(&self) -> f32 {
+        self.locked_chz.load(Ordering::Relaxed) as f32 / 100.0
+    }
+    fn set_locked_hz(&self, hz: f32) {
+        self.locked_chz.store((hz * 100.0).round() as u32, Ordering::Relaxed);
+    }
+    /// Set from the UI: Follow-strongest, or Hold on a specific tone (click-to-lock).
+    pub fn set_lock(&self, follow_max: bool, tone_hz: Option<f32>) {
+        self.follow_max.store(follow_max, Ordering::Relaxed);
+        if let Some(hz) = tone_hz {
+            self.set_locked_hz(hz);
+        }
+    }
+}
+
+/// One tuning-indicator frame for the CW spectrum strip (serialized to `cw:tune`).
+#[derive(Serialize, Clone)]
+pub struct CwTuneFrame {
+    pub bins: Vec<f32>, // normalized 0..1 magnitudes across [lo_hz, hi_hz]
+    pub lo_hz: f32,
+    pub hi_hz: f32,
+    pub tone_hz: f32,   // the tone the decoder is locked onto
+    pub target_hz: f32, // canonical pitch the decoder re-centers to (600)
+    pub level: f32,     // peak magnitude — signal-present / strength
+    pub follow_max: bool,
+}
 
 // ---------------------------------------------------------------- decimator
 /// Streaming anti-alias low-pass + integer decimation (in_rate -> 3200 Hz).
@@ -171,30 +226,59 @@ impl Conditioner {
         Self { tone_fft: FftPlanner::new().plan_fft_forward(TONE_NFFT) }
     }
 
-    /// Dominant CW tone in 400..1200 Hz (Hz).
-    fn detect_tone(&self, audio: &[f32]) -> f32 {
+    /// FFT the tail of `audio` and return the CW-band magnitude spectrum
+    /// aggregated into `TUNE_BINS` display bins (normalized 0..1), plus the
+    /// dominant tone (Hz) and its raw magnitude (signal level). Used both by
+    /// the conditioner (tone AFC) and the `cw:tune` indicator.
+    fn analyze(&self, audio: &[f32]) -> (Vec<f32>, f32, f32) {
         let m = TONE_NFFT.min(audio.len());
+        let off = audio.len() - m; // analyze the most recent samples
         let mut buf = vec![Complex32::new(0.0, 0.0); TONE_NFFT];
         for i in 0..m {
-            buf[i] = Complex32::new(audio[i], 0.0);
+            buf[i] = Complex32::new(audio[off + i], 0.0);
         }
         self.tone_fft.process(&mut buf);
         let bin_hz = SR as f32 / TONE_NFFT as f32;
-        let lo = (BAND_LO_HZ / bin_hz).floor() as usize;
+        let lo = ((BAND_LO_HZ / bin_hz).floor() as usize).max(1);
         let hi = ((BAND_HI_HZ / bin_hz).ceil() as usize).min(TONE_NFFT / 2);
-        let mut best = lo.max(1);
+        let mut best = lo;
         let mut bv = 0.0f32;
-        for b in lo.max(1)..hi {
+        for b in lo..hi {
             let mag = buf[b].norm();
             if mag > bv {
                 bv = mag;
                 best = b;
             }
         }
-        best as f32 * bin_hz
+        // Aggregate [400,1200) Hz into TUNE_BINS peak-normalized display bins.
+        let mut bins = vec![0f32; TUNE_BINS];
+        let span = (hi - lo).max(1) as f32;
+        for b in lo..hi {
+            let idx = (((b - lo) as f32 / span) * TUNE_BINS as f32) as usize;
+            let idx = idx.min(TUNE_BINS - 1);
+            bins[idx] = bins[idx].max(buf[b].norm());
+        }
+        let norm = bv.max(1e-9);
+        for v in bins.iter_mut() {
+            *v /= norm;
+        }
+        (bins, best as f32 * bin_hz, bv)
+    }
+
+    /// Dominant CW tone in 400..1200 Hz (Hz).
+    fn detect_tone(&self, audio: &[f32]) -> f32 {
+        self.analyze(audio).1
     }
 
     fn condition(&self, audio: &[f32]) -> Vec<f32> {
+        let tone = self.detect_tone(audio);
+        self.condition_at(audio, tone)
+    }
+
+    /// Isolate + normalize the signal at a GIVEN tone (Hz). Same DSP as
+    /// `condition`, but the caller supplies the tone so Hold mode can lock onto
+    /// a chosen signal instead of always snapping to the loudest.
+    fn condition_at(&self, audio: &[f32], tone: f32) -> Vec<f32> {
         let n = audio.len();
         if n < TONE_NFFT {
             return audio.to_vec();
@@ -203,8 +287,7 @@ impl Conditioner {
         let pi = std::f32::consts::PI;
         // 1. AGC — unit RMS (removes wild live-audio scale).
         let rms = (audio.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt() + 1e-9;
-        // 2. tone AFC
-        let tone = self.detect_tone(audio);
+        // 2. tone AFC — supplied by the caller (locked/tracked).
         // 3. downconvert to baseband + two cascaded 1-pole LPFs (matched-ish);
         //    incremental phasor rotation avoids large-argument trig error.
         let alpha = 1.0 - (-2.0 * pi * (COND_BW_HZ * 0.5) / sr).exp();
@@ -262,10 +345,21 @@ impl CwEngine {
         })
     }
 
-    /// Decode a window of 3200 Hz audio to text.
+    /// Narrow-band spectrum + dominant tone + level for the tuning indicator.
+    pub fn analyze(&self, audio: &[f32]) -> (Vec<f32>, f32, f32) {
+        self.cond.analyze(audio)
+    }
+
+    /// Decode a window of 3200 Hz audio to text (auto tone lock).
     pub fn decode_3200(&mut self, audio: &[f32]) -> Option<String> {
+        let tone = self.cond.detect_tone(audio);
+        self.decode_3200_at(audio, tone)
+    }
+
+    /// Decode a window, isolating the signal at a GIVEN tone (Hz).
+    pub fn decode_3200_at(&mut self, audio: &[f32], tone: f32) -> Option<String> {
         // fldigi-style front-end: isolate + normalize one CW signal first.
-        let conditioned = self.cond.condition(audio);
+        let conditioned = self.cond.condition_at(audio, tone);
         let (spec, t) = self.fe.compute(&conditioned);
         if t == 0 {
             return None;
@@ -296,11 +390,13 @@ pub struct CwNeural {
     buf: VecDeque<f32>, // rolling 3200 Hz window
     tmp: Vec<f32>,      // scratch for decimator output
     new_since_decode: usize,
+    new_since_tune: usize,
+    ctrl: Arc<CwControl>,
     app: AppHandle,
 }
 
 impl CwNeural {
-    pub fn new(in_rate: u32, app: AppHandle) -> ort::Result<Self> {
+    pub fn new(in_rate: u32, app: AppHandle, ctrl: Arc<CwControl>) -> ort::Result<Self> {
         let model_dir = resolve_model_dir(&app);
         Ok(Self {
             engine: CwEngine::load(&model_dir)?,
@@ -308,8 +404,34 @@ impl CwNeural {
             buf: VecDeque::with_capacity(WINDOW),
             tmp: Vec::new(),
             new_since_decode: 0,
+            new_since_tune: 0,
+            ctrl,
             app,
         })
+    }
+
+    /// Resolve the tone to lock onto this tick from the control + detected peak,
+    /// updating the shared lock so the UI and decode agree. Follow-max snaps to
+    /// the loudest; Hold keeps the locked tone but tracks it as the signal drifts.
+    fn resolve_tone(&self, peak_tone: f32, level: f32) -> f32 {
+        let present = level > 1e-4;
+        if self.ctrl.follow_max() {
+            if present {
+                self.ctrl.set_locked_hz(peak_tone);
+            }
+            return self.ctrl.locked_hz().max(1.0);
+        }
+        // Hold: seed on first use, then follow drift within a narrow window.
+        let locked = self.ctrl.locked_hz();
+        if locked < 1.0 {
+            self.ctrl.set_locked_hz(peak_tone);
+            return peak_tone.max(1.0);
+        }
+        if present && (peak_tone - locked).abs() <= HOLD_TRACK_HZ {
+            self.ctrl.set_locked_hz(peak_tone);
+            return peak_tone;
+        }
+        locked
     }
 
     /// Feed mono RX audio at the configured input rate.
@@ -324,12 +446,33 @@ impl CwNeural {
             self.buf.push_back(s);
         }
         self.new_since_decode += produced;
+        self.new_since_tune += produced;
+
+        // Tuning indicator: emit the narrow-band spectrum + locked tone often.
+        if self.new_since_tune >= TUNE_EVERY && self.buf.len() >= TUNE_WIN {
+            self.new_since_tune = 0;
+            let window: Vec<f32> = self.buf.iter().copied().collect();
+            let (bins, peak_tone, level) = self.engine.analyze(&window);
+            let tone = self.resolve_tone(peak_tone, level);
+            let _ = self.app.emit(
+                "cw:tune",
+                CwTuneFrame {
+                    bins,
+                    lo_hz: BAND_LO_HZ,
+                    hi_hz: BAND_HI_HZ,
+                    tone_hz: tone,
+                    target_hz: OUT_PITCH,
+                    level,
+                    follow_max: self.ctrl.follow_max(),
+                },
+            );
+        }
 
         if self.new_since_decode >= DECODE_EVERY && self.buf.len() >= MIN_DECODE {
             self.new_since_decode = 0;
             let window: Vec<f32> = self.buf.iter().copied().collect();
-            if let Some(text) = self.engine.decode_3200(&window) {
-                tracing::info!(cw = %text, "cw:text emit");
+            let tone = self.ctrl.locked_hz().max(1.0);
+            if let Some(text) = self.engine.decode_3200_at(&window, tone) {
                 let _ = self.app.emit("cw:text", text);
             }
         }

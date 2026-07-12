@@ -10,7 +10,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::dsp::{
-    CwNeural, MultiDecoder, RttyDemod, RttyTunable, RttyTxGenerator, Spectrum, TuningScope,
+    CwControl, CwNeural, MultiDecoder, RttyDemod, RttyTunable, RttyTxGenerator, Spectrum, TuningScope,
 };
 use crate::scp::ScpDb;
 use crate::tci::protocol::Message;
@@ -170,6 +170,7 @@ pub struct TciClient {
     rig: RwLock<RigState>,
     cmd_tx: RwLock<Option<mpsc::Sender<String>>>,
     rtty: Arc<RttyTunable>,
+    cw: Arc<CwControl>,
     scp: Arc<ScpDb>,
     /// TX in flight — guards against overlapping transmissions.
     tx_busy: RwLock<bool>,
@@ -182,13 +183,19 @@ pub struct TciClient {
 }
 
 impl TciClient {
-    pub fn new(app: AppHandle, rtty: Arc<RttyTunable>, scp: Arc<ScpDb>) -> Self {
+    pub fn new(
+        app: AppHandle,
+        rtty: Arc<RttyTunable>,
+        cw: Arc<CwControl>,
+        scp: Arc<ScpDb>,
+    ) -> Self {
         Self {
             app,
             state: RwLock::new(TciState::Disconnected),
             rig: RwLock::new(RigState::default()),
             cmd_tx: RwLock::new(None),
             rtty,
+            cw,
             scp,
             tx_busy: RwLock::new(false),
             tx_state: std::sync::Mutex::new(None),
@@ -597,7 +604,7 @@ impl TciClient {
                                 // DeepFist neural CW decoder — same mono audio,
                                 // emits "cw:text" as it decodes. Lazily inited.
                                 if cw.is_none() && !cw_failed {
-                                    match CwNeural::new(info.sample_rate, self.app.clone()) {
+                                    match CwNeural::new(info.sample_rate, self.app.clone(), self.cw.clone()) {
                                         Ok(d) => cw = Some(d),
                                         Err(e) => {
                                             warn!(error = %e, "CwNeural init failed; CW decode disabled");

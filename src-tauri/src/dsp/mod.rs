@@ -11,7 +11,7 @@ pub mod spectrum;
 
 pub(crate) use agc::Agc;
 pub(crate) use biquad::Biquad;
-pub use cw_neural::{CwEngine, CwNeural};
+pub use cw_neural::{CwControl, CwEngine, CwNeural, CwTuneFrame};
 pub use multi_decoder::MultiDecoder;
 pub use rtty::{RttyConfig, RttyDemod, RttyTunable};
 pub use rtty_tx::RttyTxGenerator;

@@ -3,6 +3,7 @@
   import { onCwText, scpCorrect } from "$lib/tci";
   import { entryBus } from "$lib/entry.svelte";
   import { cluster } from "$lib/cluster.svelte";
+  import CwTuningScope from "$lib/CwTuningScope.svelte";
 
   // The Rust decoder emits the full text of the current rolling ~6 s window each
   // pass, so consecutive emits overlap heavily. We stitch them into one growing
@@ -144,6 +145,7 @@
       >{/if}</div
   >
   <div class="live" title="Current rolling-window decode">{live || " "}</div>
+  <CwTuningScope />
 </section>
 
 <style>

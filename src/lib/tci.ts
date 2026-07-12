@@ -83,6 +83,31 @@ export function onCwText(cb: (text: string) => void): Promise<UnlistenFn> {
   return listen<string>("cw:text", (e) => cb(e.payload));
 }
 
+/// CW tuning-indicator frame: narrow-band spectrum + the tone the decoder is
+/// locked onto, emitted ~6x/s while decoding CW.
+export interface CwTuneFrame {
+  bins: number[]; // normalized 0..1 magnitudes across [lo_hz, hi_hz]
+  lo_hz: number;
+  hi_hz: number;
+  tone_hz: number; // locked tone
+  target_hz: number; // canonical pitch the decoder re-centers to (600)
+  level: number; // peak magnitude — signal present/strength
+  follow_max: boolean;
+}
+
+export function onCwTune(cb: (f: CwTuneFrame) => void): Promise<UnlistenFn> {
+  return listen<CwTuneFrame>("cw:tune", (e) => cb(e.payload));
+}
+
+/// Set the CW signal lock: follow the strongest peak, or Hold (optionally onto a
+/// clicked tone). Mirrors the backend `cw_set_lock` command.
+export async function cwSetLock(
+  followMax: boolean,
+  toneHz?: number,
+): Promise<void> {
+  await invoke("cw_set_lock", { followMax, toneHz: toneHz ?? null });
+}
+
 /// Fires once per character as our own RTTY transmission goes on the air,
 /// paced to the TX audio. Used to echo sent text into the decoder window.
 export function onTxEcho(cb: (chunk: string) => void): Promise<UnlistenFn> {

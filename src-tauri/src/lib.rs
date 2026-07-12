@@ -13,13 +13,14 @@ use tci::TciClient;
 use wav_player::WavPlayer;
 
 use crate::cluster::ClusterClient;
-use crate::dsp::{RttyConfig, RttyTunable};
+use crate::dsp::{CwControl, RttyConfig, RttyTunable};
 use crate::scp::ScpDb;
 
 pub struct AppState {
     pub tci: Arc<TciClient>,
     pub wav: Arc<WavPlayer>,
     pub rtty: Arc<RttyTunable>,
+    pub cw: Arc<CwControl>,
     pub scp: Arc<ScpDb>,
     pub cluster: Arc<ClusterClient>,
 }
@@ -39,11 +40,22 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let rtty = Arc::new(RttyTunable::new(RttyConfig::default()));
+            let cw = Arc::new(CwControl::default());
             let scp = Arc::new(ScpDb::new());
-            let tci = Arc::new(TciClient::new(handle.clone(), rtty.clone(), scp.clone()));
-            let wav = Arc::new(WavPlayer::new(handle.clone(), rtty.clone(), scp.clone()));
+            let tci = Arc::new(TciClient::new(
+                handle.clone(),
+                rtty.clone(),
+                cw.clone(),
+                scp.clone(),
+            ));
+            let wav = Arc::new(WavPlayer::new(
+                handle.clone(),
+                rtty.clone(),
+                cw.clone(),
+                scp.clone(),
+            ));
             let cluster = Arc::new(ClusterClient::new(handle));
-            app.manage(AppState { tci, wav, rtty, scp, cluster });
+            app.manage(AppState { tci, wav, rtty, cw, scp, cluster });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -58,6 +70,7 @@ pub fn run() {
             ipc::wav_status,
             ipc::get_rtty_config,
             ipc::set_rtty_config,
+            ipc::cw_set_lock,
             ipc::save_log,
             ipc::load_log,
             ipc::transmit,

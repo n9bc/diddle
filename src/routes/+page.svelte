@@ -13,13 +13,18 @@
   import type { RigState } from "$lib/tci";
   import { qsoLog } from "$lib/qsoLog.svelte";
   import { spots } from "$lib/spots.svelte";
-  import { settings } from "$lib/settings.svelte";
+  import { settings, resolveActiveMode } from "$lib/settings.svelte";
   import { cluster } from "$lib/cluster.svelte";
   import { macroState } from "$lib/macros.svelte";
 
   // Rig state is owned here and propagated down. Header subscribes to the
   // backend tci:rig events and writes back via $bindable.
   let rig = $state<RigState>({ freq: 0, mode: "", ptt: false });
+
+  // Which decoder + tuning indicator to show. "auto" follows the rig's mode;
+  // the operator can force CW or RTTY from the header. Only one is mounted at a
+  // time so we never decode/scope the wrong mode.
+  let activeMode = $derived(resolveActiveMode(settings.modeOverride, rig.mode));
 
   // UI zoom so the whole layout fits a laptop screen. Cmd/Ctrl with +/−/0
   // (and Cmd/Ctrl + scroll) scales the interface; the choice is persisted.
@@ -81,8 +86,11 @@
 
 <main>
   <Waterfall />
-  <DecoderView />
-  <CwDecoderView />
+  {#if activeMode === "cw"}
+    <CwDecoderView />
+  {:else}
+    <DecoderView />
+  {/if}
   <EntryWindow {rig} />
   <FKeys />
   <BandmapPanel {rig} />

@@ -12,8 +12,23 @@
   } from "$lib/tci";
   import { fmtMhz, bandFromHz } from "$lib/bands";
   import { qsoLog } from "$lib/qsoLog.svelte";
+  import {
+    settings,
+    resolveActiveMode,
+    type ModeOverride,
+  } from "$lib/settings.svelte";
 
   let { rig = $bindable() }: { rig: RigState } = $props();
+
+  const MODE_OPTS: { id: ModeOverride; label: string }[] = [
+    { id: "auto", label: "Auto" },
+    { id: "cw", label: "CW" },
+    { id: "rtty", label: "RTTY" },
+  ];
+  // The decoder actually shown (for the Auto badge + highlighting).
+  let activeMode = $derived(
+    resolveActiveMode(settings.modeOverride, rig.mode),
+  );
 
   let url = $state(DEFAULT_TCI_URL);
   let tci = $state<TciState>({ kind: "disconnected" });
@@ -83,7 +98,22 @@
 <header class="bar">
   <div class="brand">
     <span class="name">Diddle</span>
-    <span class="tag">RTTY</span>
+    <div class="mode-seg" role="group" aria-label="Decoder mode">
+      {#each MODE_OPTS as opt (opt.id)}
+        <button
+          class="seg-btn"
+          class:active={settings.modeOverride === opt.id}
+          onclick={() => settings.setModeOverride(opt.id)}
+          title={opt.id === "auto"
+            ? "Follow the rig's mode"
+            : `Force ${opt.label}`}
+        >
+          {opt.label}{#if opt.id === "auto"}<span class="auto-badge"
+              >{activeMode.toUpperCase()}</span
+            >{/if}
+        </button>
+      {/each}
+    </div>
   </div>
 
   <div class="tci">
@@ -141,8 +171,8 @@
 
   .brand {
     display: flex;
-    align-items: baseline;
-    gap: 6px;
+    align-items: center;
+    gap: 10px;
   }
 
   .name {
@@ -150,11 +180,48 @@
     letter-spacing: 0.5px;
     font-size: 15px;
   }
-  .tag {
+
+  /* Auto | CW | RTTY decoder-mode selector */
+  .mode-seg {
+    display: inline-flex;
+    border: 1px solid #262b30;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #14181b;
+  }
+  .seg-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
     color: #8a949d;
     font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 1px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    padding: 3px 9px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border-left: 1px solid #262b30;
+  }
+  .seg-btn:first-child { border-left: none; }
+  .seg-btn:hover { color: #c5d1de; background: #1b2024; }
+  .seg-btn.active {
+    color: #0a0c0d;
+    background: #4ade80;
+  }
+  .auto-badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 0 3px;
+    border-radius: 2px;
+    background: rgba(0, 0, 0, 0.25);
+    color: inherit;
+    opacity: 0.85;
+  }
+  .seg-btn:not(.active) .auto-badge {
+    background: #262b30;
+    color: #9aa4ad;
   }
 
   .tci {

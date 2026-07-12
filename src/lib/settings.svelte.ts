@@ -17,6 +17,7 @@ interface Stored {
   esm?: boolean;
   spMode?: boolean; // false = Run, true = Search & Pounce
   decodeHistoryLines?: number;
+  modeOverride?: ModeOverride;
 }
 
 // Bounds for how many decoded lines the RX window keeps before old lines
@@ -24,6 +25,20 @@ interface Stored {
 export const HISTORY_MIN = 100;
 export const HISTORY_MAX = 50_000;
 export const HISTORY_DEFAULT = 1000;
+
+// Which decoder + tuning indicator the UI shows. "auto" follows the rig's mode
+// (CW when the radio is in CW, RTTY otherwise); "cw"/"rtty" force one.
+export type ModeOverride = "auto" | "cw" | "rtty";
+export type ActiveMode = "cw" | "rtty";
+
+/** Resolve the decoder to display from the override + the rig's reported mode. */
+export function resolveActiveMode(
+  override: ModeOverride,
+  rigMode: string | undefined,
+): ActiveMode {
+  if (override === "cw" || override === "rtty") return override;
+  return (rigMode || "").toLowerCase().includes("cw") ? "cw" : "rtty";
+}
 
 class Settings {
   myCall = $state<string>("");
@@ -38,6 +53,7 @@ class Settings {
   esm = $state<boolean>(true);
   spMode = $state<boolean>(false);
   decodeHistoryLines = $state<number>(HISTORY_DEFAULT);
+  modeOverride = $state<ModeOverride>("auto");
   loaded = $state(false);
 
   load() {
@@ -59,6 +75,7 @@ class Settings {
         if (obj.decodeHistoryLines !== undefined) {
           this.decodeHistoryLines = this.clampHistory(obj.decodeHistoryLines);
         }
+        if (obj.modeOverride) this.modeOverride = obj.modeOverride;
       }
     } catch (e) {
       console.error("settings.load failed", e);
@@ -83,6 +100,7 @@ class Settings {
           esm: this.esm,
           spMode: this.spMode,
           decodeHistoryLines: this.decodeHistoryLines,
+          modeOverride: this.modeOverride,
         } satisfies Stored),
       );
     } catch (e) {
@@ -154,6 +172,11 @@ class Settings {
 
   setDecodeHistoryLines(v: number) {
     this.decodeHistoryLines = this.clampHistory(v);
+    this.save();
+  }
+
+  setModeOverride(v: ModeOverride) {
+    this.modeOverride = v;
     this.save();
   }
 }

@@ -1,0 +1,312 @@
+//! DeepFist neural CW decoder.
+//!
+//! Live RX audio (mono, typically 48 kHz from TCI) -> decimate to 3200 Hz ->
+//! log-magnitude spectrogram -> ONNX (CNN + CTC) -> greedy CTC decode -> text.
+//!
+//! The front-end **exactly** mirrors `deepfist/features/spectrogram.py`:
+//! reflect-pad N_FFT/2, periodic Hann-256, hop 48, rFFT, |.|, bins 32..97
+//! (400-1200 Hz -> 65 bins), log1p, then per-window standardize (unbiased std).
+//! Getting this bit-for-bit right is what makes the ONNX weights valid live.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use tauri::{AppHandle, Emitter, Manager};
+
+use ort::session::Session;
+use ort::value::Tensor;
+
+const SR: usize = 3200; // canonical model input rate
+const N_FFT: usize = 256;
+const HOP: usize = 48;
+const BAND_LO: usize = 32; // ceil(400 / (3200/256))
+const BAND_HI: usize = 97; // floor(1200 / (3200/256)) + 1  (exclusive)
+const FREQ_BINS: usize = BAND_HI - BAND_LO; // 65
+
+const WINDOW: usize = 6 * SR; // 19200 samples (6 s) — matches training clip length
+const DECODE_EVERY: usize = SR * 3 / 2; // re-decode every ~1.5 s of new audio
+const MIN_DECODE: usize = SR; // need >=1 s buffered before first decode
+
+// ---------------------------------------------------------------- decimator
+/// Streaming anti-alias low-pass + integer decimation (in_rate -> 3200 Hz).
+struct Decimator {
+    taps: Vec<f32>,
+    hist: VecDeque<f32>,
+    phase: usize,
+    factor: usize,
+}
+
+impl Decimator {
+    fn new(in_rate: u32) -> Self {
+        let factor = ((in_rate as usize) / SR).max(1); // 15 for 48 kHz
+        let n = 121usize;
+        let m = (n - 1) as f32 / 2.0;
+        let fc = 1440.0 / in_rate as f32; // normalized cutoff (~0.9 * out Nyquist)
+        let pi = std::f32::consts::PI;
+        let mut taps = vec![0f32; n];
+        let mut sum = 0.0f32;
+        for i in 0..n {
+            let x = i as f32 - m;
+            let sinc = if x.abs() < 1e-9 {
+                2.0 * fc
+            } else {
+                (2.0 * pi * fc * x).sin() / (pi * x)
+            };
+            let w = 0.54 - 0.46 * (2.0 * pi * i as f32 / (n as f32 - 1.0)).cos(); // Hamming
+            taps[i] = sinc * w;
+            sum += taps[i];
+        }
+        for t in taps.iter_mut() {
+            *t /= sum; // unity DC gain
+        }
+        Self {
+            taps,
+            hist: VecDeque::from(vec![0f32; n]),
+            phase: 0,
+            factor,
+        }
+    }
+
+    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        for &s in input {
+            self.hist.pop_front();
+            self.hist.push_back(s);
+            self.phase += 1;
+            if self.phase >= self.factor {
+                self.phase = 0;
+                let mut acc = 0.0f32;
+                for (t, h) in self.taps.iter().zip(self.hist.iter()) {
+                    acc += t * h;
+                }
+                out.push(acc);
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------- spectrogram
+struct SpectrogramFE {
+    fft: Arc<dyn Fft<f32>>,
+    hann: Vec<f32>,
+}
+
+impl SpectrogramFE {
+    fn new() -> Self {
+        let fft = FftPlanner::new().plan_fft_forward(N_FFT);
+        let pi = std::f32::consts::PI;
+        // periodic Hann (divisor N, matches torch.hann_window default)
+        let hann = (0..N_FFT)
+            .map(|n| 0.5 - 0.5 * (2.0 * pi * n as f32 / N_FFT as f32).cos())
+            .collect();
+        Self { fft, hann }
+    }
+
+    /// audio @ 3200 Hz -> row-major [FREQ_BINS, T] standardized spectrogram + T.
+    fn compute(&self, audio: &[f32]) -> (Vec<f32>, usize) {
+        let pad = N_FFT / 2;
+        let padded = reflect_pad(audio, pad);
+        if padded.len() < N_FFT {
+            return (Vec::new(), 0);
+        }
+        let n_frames = 1 + (padded.len() - N_FFT) / HOP;
+        let mut spec = vec![0f32; FREQ_BINS * n_frames]; // [F, T]
+        let mut buf = vec![Complex32::new(0.0, 0.0); N_FFT];
+        for f in 0..n_frames {
+            let start = f * HOP;
+            for i in 0..N_FFT {
+                buf[i] = Complex32::new(padded[start + i] * self.hann[i], 0.0);
+            }
+            self.fft.process(&mut buf);
+            for (k, bin) in (BAND_LO..BAND_HI).enumerate() {
+                spec[k * n_frames + f] = (1.0 + buf[bin].norm()).ln(); // log1p|.|
+            }
+        }
+        // per-window standardize: (x - mean) / (std + 1e-6), unbiased std (N-1)
+        let total = (FREQ_BINS * n_frames) as f32;
+        let mean = spec.iter().sum::<f32>() / total;
+        let var = spec.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / (total - 1.0);
+        let denom = var.sqrt() + 1e-6;
+        for x in spec.iter_mut() {
+            *x = (*x - mean) / denom;
+        }
+        (spec, n_frames)
+    }
+}
+
+/// numpy/torch-style reflect pad (mirror around edge sample, no edge repeat).
+fn reflect_pad(x: &[f32], pad: usize) -> Vec<f32> {
+    let n = x.len();
+    if n <= pad {
+        return x.to_vec();
+    }
+    let mut out = Vec::with_capacity(n + 2 * pad);
+    for i in (1..=pad).rev() {
+        out.push(x[i]);
+    }
+    out.extend_from_slice(x);
+    for i in 1..=pad {
+        out.push(x[n - 1 - i]);
+    }
+    out
+}
+
+// ------------------------------------------------------- decode core (UI-free)
+/// Model session + tokens + spectrogram front-end. Decodes 3200 Hz audio to text;
+/// no Tauri / streaming state, so it's directly testable from an example or test.
+pub struct CwEngine {
+    session: Session,
+    tokens: Vec<String>,
+    fe: SpectrogramFE,
+}
+
+impl CwEngine {
+    pub fn load(model_dir: &Path) -> ort::Result<Self> {
+        let onnx = model_dir.join("deepfist.onnx");
+        tracing::info!("CwEngine: loading model {}", onnx.display());
+        let session = Session::builder()?.commit_from_file(&onnx)?;
+        let tokens = load_tokens(&model_dir.join("deepfist.onnx.json"));
+        Ok(Self {
+            session,
+            tokens,
+            fe: SpectrogramFE::new(),
+        })
+    }
+
+    /// Decode a window of 3200 Hz audio to text.
+    pub fn decode_3200(&mut self, audio: &[f32]) -> Option<String> {
+        let (spec, t) = self.fe.compute(audio);
+        if t == 0 {
+            return None;
+        }
+        let input = Tensor::from_array(([1usize, 1, FREQ_BINS, t], spec)).ok()?;
+        let outputs = self.session.run(ort::inputs!["spectrogram" => input]).ok()?;
+        // log_probs: [time_out, batch=1, class]
+        let (shape, data) = outputs["log_probs"].try_extract_tensor::<f32>().ok()?;
+        let t_out = shape[0] as usize;
+        let classes = shape[2] as usize;
+        let ids = greedy_ctc(data, t_out, classes);
+        Some(ids.into_iter().map(|i| self.tokens[i].as_str()).collect())
+    }
+
+    /// Decode a whole clip at an arbitrary input rate (decimates to 3200 first).
+    pub fn decode_clip(&mut self, audio: &[f32], in_rate: u32) -> Option<String> {
+        let mut decim = Decimator::new(in_rate);
+        let mut a3200 = Vec::new();
+        decim.process(audio, &mut a3200);
+        self.decode_3200(&a3200)
+    }
+}
+
+// ------------------------------------------------------------ streaming decoder
+pub struct CwNeural {
+    engine: CwEngine,
+    decim: Decimator,
+    buf: VecDeque<f32>, // rolling 3200 Hz window
+    tmp: Vec<f32>,      // scratch for decimator output
+    new_since_decode: usize,
+    app: AppHandle,
+}
+
+impl CwNeural {
+    pub fn new(in_rate: u32, app: AppHandle) -> ort::Result<Self> {
+        let model_dir = resolve_model_dir(&app);
+        Ok(Self {
+            engine: CwEngine::load(&model_dir)?,
+            decim: Decimator::new(in_rate),
+            buf: VecDeque::with_capacity(WINDOW),
+            tmp: Vec::new(),
+            new_since_decode: 0,
+            app,
+        })
+    }
+
+    /// Feed mono RX audio at the configured input rate.
+    pub fn push_audio(&mut self, input: &[f32]) {
+        self.tmp.clear();
+        self.decim.process(input, &mut self.tmp);
+        let produced = self.tmp.len();
+        for &s in self.tmp.iter() {
+            if self.buf.len() == WINDOW {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(s);
+        }
+        self.new_since_decode += produced;
+
+        if self.new_since_decode >= DECODE_EVERY && self.buf.len() >= MIN_DECODE {
+            self.new_since_decode = 0;
+            let window: Vec<f32> = self.buf.iter().copied().collect();
+            if let Some(text) = self.engine.decode_3200(&window) {
+                let _ = self.app.emit("cw:text", text);
+            }
+        }
+    }
+}
+
+/// greedy CTC: argmax per frame, drop blanks (id 0), collapse repeats.
+fn greedy_ctc(logits: &[f32], t: usize, classes: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = usize::MAX;
+    for ti in 0..t {
+        let row = &logits[ti * classes..ti * classes + classes];
+        let mut best = 0usize;
+        let mut bv = row[0];
+        for c in 1..classes {
+            if row[c] > bv {
+                bv = row[c];
+                best = c;
+            }
+        }
+        if best != prev {
+            if best != 0 {
+                out.push(best);
+            }
+            prev = best;
+        }
+    }
+    out
+}
+
+/// Resolve the directory holding `deepfist.onnx` (+ sidecar): explicit env
+/// override, then the bundled resource dir (release), then the crate's `models/`
+/// (dev / `cargo run`).
+fn resolve_model_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(d) = std::env::var("DEEPFIST_MODEL_DIR") {
+        let p = PathBuf::from(d);
+        if p.join("deepfist.onnx").exists() {
+            return p;
+        }
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        let p = res.join("models");
+        if p.join("deepfist.onnx").exists() {
+            return p;
+        }
+    }
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models"))
+}
+
+/// Load the token table from the ONNX sidecar; falls back to a built-in table.
+fn load_tokens(sidecar: &Path) -> Vec<String> {
+    if let Ok(txt) = std::fs::read_to_string(sidecar) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(arr) = v.get("tokens").and_then(|t| t.as_array()) {
+                let toks: Vec<String> = arr
+                    .iter()
+                    .filter_map(|t| t.as_str().map(|s| if s == "<blank>" { "".into() } else { s.to_string() }))
+                    .collect();
+                if toks.len() > 1 {
+                    return toks;
+                }
+            }
+        }
+    }
+    // fallback: 48-class table (blank rendered as empty)
+    let mut t: Vec<String> = vec!["".into(), " ".into()];
+    t.extend("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890.,?/=+-@".chars().map(|c| c.to_string()));
+    t.push("<SK>".into());
+    t.push("<KN>".into());
+    t
+}

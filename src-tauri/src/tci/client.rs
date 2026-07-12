@@ -10,7 +10,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::dsp::{
-    MultiDecoder, RttyDemod, RttyTunable, RttyTxGenerator, Spectrum, TuningScope,
+    CwNeural, MultiDecoder, RttyDemod, RttyTunable, RttyTxGenerator, Spectrum, TuningScope,
 };
 use crate::scp::ScpDb;
 use crate::tci::protocol::Message;
@@ -476,6 +476,8 @@ impl TciClient {
         let mut rtty_gen: u64 = 0;
         // Multi-decoder — runs in parallel for spot detection.
         let mut multi: Option<MultiDecoder> = None;
+        let mut cw: Option<CwNeural> = None;
+        let mut cw_failed = false;
         // Tuning scope — rebuilt with the demod when tones change.
         let mut scope: Option<TuningScope> = None;
         let mut audio_calibrated = false;
@@ -591,6 +593,22 @@ impl TciClient {
                                     )
                                 });
                                 multi_dec.push_audio(&mono);
+
+                                // DeepFist neural CW decoder — same mono audio,
+                                // emits "cw:text" as it decodes. Lazily inited.
+                                if cw.is_none() && !cw_failed {
+                                    match CwNeural::new(info.sample_rate, self.app.clone()) {
+                                        Ok(d) => cw = Some(d),
+                                        Err(e) => {
+                                            warn!(error = %e, "CwNeural init failed; CW decode disabled");
+                                            cw_failed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(c) = cw.as_mut() {
+                                    c.push_audio(&mono);
+                                }
+
                                 for frame in sp.push(&mono) {
                                     multi_dec.push_spectrum(&frame.mags_db, frame.fft_size);
                                     let _ = self.app.emit("spectrum", &frame);

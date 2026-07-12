@@ -2,6 +2,7 @@
 
 mod agc;
 mod biquad;
+pub mod cw_neural;
 pub mod multi_decoder;
 pub mod rtty;
 pub mod rtty_tx;
@@ -10,6 +11,7 @@ pub mod spectrum;
 
 pub(crate) use agc::Agc;
 pub(crate) use biquad::Biquad;
+pub use cw_neural::{CwEngine, CwNeural};
 pub use multi_decoder::MultiDecoder;
 pub use rtty::{RttyConfig, RttyDemod, RttyTunable};
 pub use rtty_tx::RttyTxGenerator;

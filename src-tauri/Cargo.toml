@@ -40,6 +40,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # DSP
 rustfft = "6"
 
+# ONNX Runtime — DeepFist neural CW decoder. download-binaries pulls a prebuilt
+# ORT at build time so the app stays self-contained across platforms.
+ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+
 # HTTP (for fetching MASTER.SCP from supercheckpartial.com). rustls-tls keeps
 # the build self-contained — no system OpenSSL needed on macOS/Linux/Windows.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

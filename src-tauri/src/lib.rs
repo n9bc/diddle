@@ -67,6 +67,7 @@ pub fn run() {
             ipc::scp_load_file,
             ipc::scp_status,
             ipc::scp_contains_any,
+            ipc::scp_correct,
             ipc::scp_auto_download,
             ipc::cluster_connect,
             ipc::cluster_disconnect,

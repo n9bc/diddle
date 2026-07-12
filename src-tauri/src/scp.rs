@@ -59,6 +59,35 @@ pub struct ScpStatus {
     pub source: String, // "starter" | "file:/path/..."
 }
 
+/// True if `a` and `b` are within edit-distance 1 (one substitution, insertion,
+/// or deletion). Length-aware and allocation-free — cheap enough to run over the
+/// whole SCP list per token.
+fn edit_within1(a: &str, b: &str) -> bool {
+    let (a, b): (&[u8], &[u8]) = (a.as_bytes(), b.as_bytes());
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        return a.iter().zip(b).filter(|(x, y)| x != y).count() <= 1;
+    }
+    // one insertion/deletion — make `a` the longer
+    let (a, b) = if la > lb { (a, b) } else { (b, a) };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            i += 1;
+        }
+    }
+    true
+}
+
 pub struct ScpDb {
     inner: RwLock<Vec<String>>,
     source: RwLock<String>,
@@ -110,6 +139,42 @@ impl ScpDb {
     pub fn contains(&self, call: &str) -> bool {
         let c = call.trim().to_ascii_uppercase();
         self.inner.read().unwrap().binary_search(&c).is_ok()
+    }
+
+    /// Snap a (possibly garbled) decoded callsign to a real SCP entry.
+    /// Exact hit -> itself. Otherwise the UNIQUE call within edit-distance 1;
+    /// if several are within 1 edit, break the tie with `prefer` (e.g. calls
+    /// already spotted on the cluster / seen on the band). Returns None when
+    /// there's no confident match — never guesses. Real-time: a single scan
+    /// with a length pre-filter over ~50k calls is sub-millisecond.
+    pub fn correct(&self, token: &str, prefer: &[String]) -> Option<String> {
+        let t = token.trim().to_ascii_uppercase();
+        if t.len() < 3 {
+            return None;
+        }
+        let calls = self.inner.read().unwrap();
+        if calls.binary_search(&t).is_ok() {
+            return Some(t); // exact — already a real call
+        }
+        let tl = t.len() as isize;
+        let cands: Vec<&String> = calls
+            .iter()
+            .filter(|c| (c.len() as isize - tl).abs() <= 1 && edit_within1(&t, c))
+            .collect();
+        match cands.len() {
+            0 => None,
+            1 => Some(cands[0].clone()),
+            _ => {
+                // ambiguous — prefer a cluster/band-active candidate if exactly one
+                let up: Vec<String> = prefer.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
+                let hit: Vec<&&String> = cands.iter().filter(|c| up.contains(c)).collect();
+                if hit.len() == 1 {
+                    Some(hit[0].to_string())
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn search(&self, query: &str, max: usize) -> Vec<String> {
@@ -205,5 +270,25 @@ mod tests {
         assert!(db.contains("k5zd")); // case-insensitive
         assert!(!db.contains("JD2")); // garbage partial
         assert!(!db.contains("ISFXG9"));
+    }
+
+    #[test]
+    fn edit_within1_cases() {
+        assert!(edit_within1("WP3Z", "WP3C")); // 1 substitution
+        assert!(edit_within1("K5ZD", "K5ZD")); // identical
+        assert!(edit_within1("K5Z", "K5ZD")); // 1 insertion
+        assert!(edit_within1("K5ZDD", "K5ZD")); // 1 deletion
+        assert!(!edit_within1("WP3Z", "AB1C")); // far apart
+        assert!(!edit_within1("K5ZD", "K6YE")); // 2 substitutions
+        assert!(!edit_within1("K5ZD", "K5")); // length diff 2
+    }
+
+    #[test]
+    fn correct_exact_and_none() {
+        let db = ScpDb::new();
+        assert_eq!(db.correct("K5ZD", &[]), Some("K5ZD".to_string())); // exact hit
+        assert_eq!(db.correct("k5zd", &[]), Some("K5ZD".to_string())); // case-insensitive
+        assert_eq!(db.correct("ZZ9ZZZ", &[]), None); // nothing close
+        assert_eq!(db.correct("K5", &[]), None); // too short to correct
     }
 }

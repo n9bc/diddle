@@ -188,6 +188,18 @@ pub async fn scp_contains_any(
     Ok(String::new())
 }
 
+/// Snap a decoded callsign to a real SCP entry. `prefer` = calls to favor when
+/// several are within one edit (e.g. current cluster spots / band-active calls).
+/// Returns the corrected call, or null if there's no confident match.
+#[tauri::command]
+pub async fn scp_correct(
+    state: State<'_, AppState>,
+    token: String,
+    prefer: Vec<String>,
+) -> Result<Option<String>, String> {
+    Ok(state.scp.correct(&token, &prefer))
+}
+
 #[derive(serde::Serialize)]
 pub struct ScpAutoDownloadResult {
     pub status: ScpStatus,

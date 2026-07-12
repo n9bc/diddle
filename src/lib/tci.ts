@@ -155,6 +155,16 @@ export async function scpContainsAny(calls: string[]): Promise<string> {
   return await invoke("scp_contains_any", { calls });
 }
 
+/// Snap a (possibly garbled) decoded call to a real SCP entry. `prefer` biases
+/// the tie-break toward calls already on the band (cluster spots). Returns the
+/// corrected call (== token if it was already exact), or null if no confident match.
+export async function scpCorrect(
+  token: string,
+  prefer: string[] = [],
+): Promise<string | null> {
+  return await invoke("scp_correct", { token, prefer });
+}
+
 export interface ScpAutoDownloadResult {
   status: ScpStatus;
   path: string;

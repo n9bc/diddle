@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
-  import { onCwText } from "$lib/tci";
+  import { onCwText, scpCorrect } from "$lib/tci";
   import { entryBus } from "$lib/entry.svelte";
+  import { cluster } from "$lib/cluster.svelte";
 
   // The Rust decoder emits the full text of the current rolling ~6 s window each
   // pass, so consecutive emits overlap heavily. We stitch them into one growing
@@ -73,6 +74,31 @@
 
   let segs = $derived(segments(transcript));
 
+  // SCP + cluster callsign correction. Each detected call is looked up once and
+  // cached: undefined = pending, null = no confident match, string = the real
+  // call (== token if it was already exact, != token if snapped). Cluster spots
+  // break ties when several real calls are within one edit.
+  let corrections = $state<Record<string, string | null | undefined>>({});
+  function clusterCalls(): string[] {
+    try {
+      return (cluster.spots ?? [])
+        .map((s: { dx_call?: string }) => (s.dx_call ?? "").toUpperCase())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  function ensureCorrection(call: string) {
+    if (call in corrections) return;
+    corrections[call] = undefined; // pending
+    scpCorrect(call, clusterCalls())
+      .then((r) => (corrections[call] = r))
+      .catch(() => (corrections[call] = null));
+  }
+  $effect(() => {
+    for (const s of segs) if (s.call) ensureCorrection(s.call);
+  });
+
   function onScroll() {
     if (!scrollEl) return;
     const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
@@ -102,10 +128,17 @@
     class="rx-text"
     bind:this={scrollEl}
     onscroll={onScroll}
-    >{#each segs as seg}{#if seg.call}<button
+    >{#each segs as seg}{#if seg.call}{@const corr = corrections[seg.call]}<button
           class="call-chip"
-          title={`Load ${seg.call} into the entry form`}
-          onclick={() => entryBus.setCall(seg.call!)}>{seg.s}</button
+          class:validated={corr === seg.call}
+          class:corrected={typeof corr === "string" && corr !== seg.call}
+          title={typeof corr === "string" && corr !== seg.call
+            ? `corrected from ${seg.s} — click to load ${corr}`
+            : corr === seg.call
+              ? `SCP-confirmed — click to load ${corr}`
+              : `Load ${seg.call} into the entry form`}
+          onclick={() => entryBus.setCall(typeof corr === "string" ? corr : seg.call!)}
+          >{typeof corr === "string" ? corr : seg.s}</button
         >{:else}<span>{seg.s}</span>{/if}{/each}{#if segs.length === 0}<span class="dim"
         >waiting for CW…</span
       >{/if}</div
@@ -209,5 +242,22 @@
     background: #4ade80;
     color: #07120a;
     outline: none;
+  }
+  /* Exact SCP hit — a known real call. */
+  .call-chip.validated {
+    color: #7ef0a8;
+    background: rgba(74, 222, 128, 0.28);
+    font-weight: 600;
+  }
+  /* Snapped from a garbled decode to a real SCP call (cluster-tie-broken). */
+  .call-chip.corrected {
+    color: #fcd34d;
+    background: rgba(251, 191, 36, 0.18);
+    border-bottom: 1px dotted #fcd34d;
+  }
+  .call-chip.corrected:hover,
+  .call-chip.corrected:focus-visible {
+    background: #fcd34d;
+    color: #1a1400;
   }
 </style>

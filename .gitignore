@@ -11,3 +11,6 @@ node_modules
 !.env.example
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+# Model backups (13MB+, keep out of git)
+*.bak

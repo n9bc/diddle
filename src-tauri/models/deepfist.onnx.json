@@ -1,7 +1,7 @@
 {
   "model": "deepfist-cw-ctc",
-  "created_utc": "2026-07-12T05:42:03.569140+00:00",
-  "git_commit": "2571fdc606d9d0c0c652fbf34d83252f37749131",
+  "created_utc": "2026-07-12T19:16:53.174020+00:00",
+  "git_commit": "ac4a82a5e84e6f401fd5965d81c81c8b69d78ef5",
   "input": {
     "name": "spectrogram",
     "layout": "[batch,1,freq=65,time]",
